@@ -628,8 +628,8 @@ async function makeThumb(file, kind){
     }
   } finally { URL.revokeObjectURL(url); }
 }
-async function rebuildVideoThumbs(){
-  const vids = state.files.filter(f => f.kind === 'video');
+async function rebuildVideoThumbs(list){
+  const vids = list || state.files.filter(f => f.kind === 'video');
   if (!vids.length) { toast('No videos to fix yet'); return; }
   let ok = 0;
   for (let i = 0; i < vids.length; i++) {
@@ -646,19 +646,20 @@ async function rebuildVideoThumbs(){
 async function importFiles(list){
   const files = list.filter(f => kindOf(f));
   if (!files.length) { toast('No photos or videos selected'); return; }
-  let added = 0, failed = 0;
+  let added = 0, failed = 0; const newVideos = [];
   for (let i = 0; i < files.length; i++) {
     const f = files[i], kind = kindOf(f);
     toast('Adding ' + (i + 1) + ' of ' + files.length + '\u2026', 0);
     let thumb = null;
-    try { thumb = await makeThumb(f, kind); } catch (err) { thumb = null; }
+    if (kind === 'image') { try { thumb = await makeThumb(f, kind); } catch (err) { thumb = null; } }
     const meta = { id: uid(), folderId: state.folderId, name: f.name, type: f.type, kind: kind, size: f.size, added: Date.now() + i, thumb: thumb };
-    try { await saveFile(meta, f); state.files.push(meta); added++; }
+    try { await saveFile(meta, f); state.files.push(meta); added++; if (kind === 'video') newVideos.push(meta); }
     catch (err) { failed++; break; }
   }
   render();
   if (failed) toast('Stopped: the browser ran out of storage space. Added ' + added + '.', 6000);
-  else toast('Added ' + added + (added === 1 ? ' item' : ' items'));
+  else if (!newVideos.length) toast('Added ' + added + (added === 1 ? ' item' : ' items'));
+  if (newVideos.length && !failed) await rebuildVideoThumbs(newVideos);
 }
 
 /* ---------- viewer ---------- */
