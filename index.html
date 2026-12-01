@@ -527,7 +527,7 @@ async function deleteFiles(ids){
 $('#menuBtn').onclick = async () => {
   const items = [{ key: 'newf', label: 'New folder' }];
   if (state.folderId !== '') items.push({ key: 'ren', label: 'Rename this folder' }, { key: 'delf', label: 'Delete this folder', danger: true });
-  items.push({ key: 'pin', label: 'Change PIN' }, { key: 'store', label: 'Storage info' }, { key: 'lock', label: 'Lock now' });
+  items.push({ key: 'fixv', label: 'Fix video previews', sub: 'Rebuilds thumbnails for videos already added' }, { key: 'pin', label: 'Change PIN' }, { key: 'store', label: 'Storage info' }, { key: 'lock', label: 'Lock now' });
   const k = await sheet('Menu', items);
   if (k === 'newf') { const id = await createFolder(); if (id) render(); }
   else if (k === 'ren') renameFolder();
@@ -535,6 +535,7 @@ $('#menuBtn').onclick = async () => {
   else if (k === 'pin') startChangePin();
   else if (k === 'lock') doLock();
   else if (k === 'store') showStorage();
+  else if (k === 'fixv') rebuildVideoThumbs();
 };
 async function showStorage(){
   let text = 'Storage details aren\u2019t available in this browser.';
@@ -558,36 +559,89 @@ $('#picker').addEventListener('change', async e => {
   const list = Array.from(e.target.files || []); e.target.value = '';
   if (list.length) await importFiles(list);
 });
-function makeThumb(file, kind){
-  return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(file), S = 320;
-    let finished = false;
-    const fail = err => { if (finished) return; finished = true; URL.revokeObjectURL(url); reject(err); };
-    const draw = (src, w, h) => {
-      if (finished) return;
-      if (!w || !h) return fail(new Error('size'));
-      try {
-        const c = document.createElement('canvas'); c.width = c.height = S;
-        const x = c.getContext('2d'), s = Math.max(S / w, S / h), dw = w * s, dh = h * s;
-        x.drawImage(src, (S - dw) / 2, (S - dh) / 2, dw, dh);
-        c.toBlob(b => { if (finished) return; finished = true; URL.revokeObjectURL(url); b ? resolve(b) : reject(new Error('blob')); }, 'image/jpeg', 0.72);
-      } catch (err) { fail(err); }
-    };
+function coverCanvas(src, w, h){
+  const S = 320, c = document.createElement('canvas'); c.width = c.height = S;
+  const x = c.getContext('2d'), k = Math.max(S / w, S / h), dw = w * k, dh = h * k;
+  x.drawImage(src, (S - dw) / 2, (S - dh) / 2, dw, dh);
+  return c;
+}
+function isDark(c){
+  try {
+    const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+    let sum = 0, n = 0;
+    for (let i = 0; i < d.length; i += 4 * 97) { sum += d[i] + d[i + 1] + d[i + 2]; n += 3; }
+    return n > 0 && sum / n < 6;
+  } catch (e) { return false; }
+}
+const canvasBlob = c => new Promise((res, rej) => c.toBlob(b => b ? res(b) : rej(new Error('blob')), 'image/jpeg', 0.72));
+const withTimeout = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms))]);
+const once = (t, ev) => new Promise((res, rej) => {
+  t.addEventListener(ev, () => res(), { once: true });
+  t.addEventListener('error', () => rej(new Error('media')), { once: true });
+});
+async function paintFrame(v){
+  try {
+    const p = v.play(); if (p && p.catch) await p.catch(() => {});
+    await new Promise(r => {
+      if (v.requestVideoFrameCallback) { v.requestVideoFrameCallback(() => r()); setTimeout(r, 600); }
+      else setTimeout(r, 300);
+    });
+    v.pause();
+  } catch (e) {}
+}
+async function makeThumb(file, kind){
+  const url = URL.createObjectURL(file);
+  try {
     if (kind === 'image') {
       const im = new Image();
-      im.onload = () => draw(im, im.naturalWidth, im.naturalHeight);
-      im.onerror = () => fail(new Error('img'));
-      im.src = url;
-    } else {
-      const v = document.createElement('video');
-      v.muted = true; v.playsInline = true; v.preload = 'metadata'; v.setAttribute('playsinline', '');
-      const timer = setTimeout(() => fail(new Error('timeout')), 8000);
-      v.onloadedmetadata = () => { try { v.currentTime = Math.min(1, (v.duration || 2) / 4); } catch (err) { fail(err); } };
-      v.onseeked = () => { clearTimeout(timer); draw(v, v.videoWidth, v.videoHeight); };
-      v.onerror = () => { clearTimeout(timer); fail(new Error('vid')); };
-      v.src = url;
+      const loaded = new Promise((res, rej) => { im.onload = () => res(); im.onerror = () => rej(new Error('img')); });
+      im.src = url; await withTimeout(loaded, 15000);
+      return await canvasBlob(coverCanvas(im, im.naturalWidth, im.naturalHeight));
     }
-  });
+    const v = document.createElement('video');
+    v.muted = true; v.playsInline = true; v.preload = 'auto';
+    v.setAttribute('playsinline', ''); v.setAttribute('muted', '');
+    v.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none';
+    document.body.appendChild(v);
+    try {
+      const meta = once(v, 'loadedmetadata');
+      v.src = url; await withTimeout(meta, 10000);
+      if (!v.videoWidth || !v.videoHeight) throw new Error('size');
+      const d = isFinite(v.duration) && v.duration > 0 ? v.duration : 2;
+      const times = [Math.min(1, d / 4), d / 2, Math.min(0.1, d / 10)];
+      let first = null;
+      for (const t of times) {
+        try {
+          const sk = once(v, 'seeked'); v.currentTime = t; await withTimeout(sk, 8000);
+          await paintFrame(v);
+          const c = coverCanvas(v, v.videoWidth, v.videoHeight);
+          if (!isDark(c)) return await canvasBlob(c);
+          if (!first) first = c;
+        } catch (e) {}
+      }
+      if (first) return await canvasBlob(first);
+      throw new Error('noframe');
+    } finally {
+      try { v.pause(); } catch (e) {}
+      v.removeAttribute('src'); try { v.load(); } catch (e) {}
+      v.remove();
+    }
+  } finally { URL.revokeObjectURL(url); }
+}
+async function rebuildVideoThumbs(){
+  const vids = state.files.filter(f => f.kind === 'video');
+  if (!vids.length) { toast('No videos to fix yet'); return; }
+  let ok = 0;
+  for (let i = 0; i < vids.length; i++) {
+    toast('Fixing previews ' + (i + 1) + ' of ' + vids.length + '…', 0);
+    try {
+      const blob = await dbGet('blobs', vids[i].id); if (!blob) continue;
+      vids[i].thumb = await makeThumb(blob, 'video');
+      await updateFiles([vids[i]]); ok++;
+    } catch (e) {}
+  }
+  render();
+  toast('Rebuilt ' + ok + ' of ' + vids.length + ' previews', 4000);
 }
 async function importFiles(list){
   const files = list.filter(f => kindOf(f));
