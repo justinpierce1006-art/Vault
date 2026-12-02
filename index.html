@@ -67,10 +67,11 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:poin
 .pad button:disabled{opacity:.35}
 
 /* Viewer */
-#viewer{position:fixed;inset:0;z-index:50;background:#000;touch-action:pan-y}
+#viewer{position:fixed;inset:0;z-index:50;background:#000;touch-action:none;overscroll-behavior:none}
 #vstage{position:absolute;inset:0;display:flex;align-items:center;justify-content:center}
 #vstage img,#vstage video{max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain;background:#000}
 #vstage video{width:100%;height:100%}
+#vstage img{transform-origin:50% 50%;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;-webkit-user-drag:none}
 #vbar{position:absolute;top:0;left:0;right:0;display:flex;align-items:center;gap:4px;padding:calc(var(--sat) + 8px) calc(var(--sar) + 10px) 14px calc(var(--sal) + 10px);background:linear-gradient(#000c,#0000);z-index:2}
 #vbar .tb{color:#fff}
 #vbar .del{color:var(--danger)}
@@ -667,6 +668,7 @@ const viewer = $('#viewer'), stage = $('#vstage');
 function clearStage(){
   const v = stage.querySelector('video'); if (v) { try { v.pause(); } catch (e) {} v.removeAttribute('src'); v.load(); }
   stage.innerHTML = '';
+  zReset(); tmode = 0; clearTimeout(tapTimer);
   if (viewURL) { URL.revokeObjectURL(viewURL); viewURL = null; }
 }
 function openViewer(i){
@@ -725,15 +727,100 @@ $('#vMove').onclick = async () => {
   const dest = await pickFolder(); if (dest === null) return;
   await moveFiles([meta.id], dest); afterViewerChange();
 };
-let tx = 0, ty = 0;
-stage.addEventListener('touchstart', e => { const t = e.touches[0]; tx = t.clientX; ty = t.clientY; }, { passive: true });
-stage.addEventListener('touchend', e => {
-  const t = e.changedTouches[0], dx = t.clientX - tx, dy = t.clientY - ty;
-  const isVid = stage.firstChild && stage.firstChild.tagName === 'VIDEO';
-  if (isVid && ty > window.innerHeight - 150) return;
-  if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) step(dx < 0 ? 1 : -1);
+/* ---------- pinch to zoom, pan, double-tap, swipe ---------- */
+const Z = { s: 1, x: 0, y: 0, max: 12 };
+const zImg = () => { const m = stage.firstChild; return m && m.tagName === 'IMG' ? m : null; };
+function zApply(smooth){
+  const m = zImg(); if (!m) return;
+  m.style.transition = smooth ? 'transform .2s ease-out' : 'none';
+  m.style.transform = (Z.s === 1 && !Z.x && !Z.y) ? '' : 'translate(' + Z.x + 'px,' + Z.y + 'px) scale(' + Z.s + ')';
+}
+function zReset(){ Z.s = 1; Z.x = 0; Z.y = 0; }
+function zClamp(){
+  const m = zImg(); if (!m) return;
+  const mx = Math.max(0, (m.offsetWidth * Z.s - stage.clientWidth) / 2);
+  const my = Math.max(0, (m.offsetHeight * Z.s - stage.clientHeight) / 2);
+  Z.x = Math.max(-mx, Math.min(mx, Z.x)); Z.y = Math.max(-my, Math.min(my, Z.y));
+}
+function zFocus(cx, cy){ const r = stage.getBoundingClientRect(); return { x: cx - (r.left + r.width / 2), y: cy - (r.top + r.height / 2) }; }
+function zoomTo(f, s2, smooth){
+  const px = (f.x - Z.x) / Z.s, py = (f.y - Z.y) / Z.s;
+  Z.s = s2; Z.x = f.x - s2 * px; Z.y = f.y - s2 * py;
+  zClamp(); zApply(smooth);
+}
+let tmode = 0, sx = 0, sy = 0, st0 = 0, lx = 0, ly = 0, moved = false;
+let pd0 = 1, ps0 = 1, pm0 = { x: 0, y: 0 }, pt0 = { x: 0, y: 0 };
+let lastTouchEnd = 0, lastTapAt = 0, lastTap = { x: 0, y: 0 }, tapTimer = null;
+const tdist = (a, b) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+
+function handleTap(t){
+  const now = Date.now();
+  if (now - lastTapAt < 300 && Math.hypot(t.clientX - lastTap.x, t.clientY - lastTap.y) < 40) {
+    clearTimeout(tapTimer); lastTapAt = 0;
+    if (Z.s > 1.05) { zReset(); zApply(true); }
+    else zoomTo(zFocus(t.clientX, t.clientY), 3.5, true);
+    return;
+  }
+  lastTapAt = now; lastTap = { x: t.clientX, y: t.clientY };
+  clearTimeout(tapTimer);
+  tapTimer = setTimeout(() => viewer.classList.toggle('bare'), 280);
+}
+stage.addEventListener('touchstart', e => {
+  if (e.touches.length >= 2 && zImg()) {
+    const a = e.touches[0], b = e.touches[1];
+    tmode = 2; moved = true; clearTimeout(tapTimer); lastTapAt = 0;
+    pd0 = tdist(a, b) || 1; ps0 = Z.s; pt0 = { x: Z.x, y: Z.y };
+    pm0 = zFocus((a.clientX + b.clientX) / 2, (a.clientY + b.clientY) / 2);
+    return;
+  }
+  if (e.touches.length === 1) {
+    const t = e.touches[0];
+    tmode = 1; moved = false; sx = lx = t.clientX; sy = ly = t.clientY; st0 = Date.now();
+  }
 }, { passive: true });
-stage.addEventListener('click', e => { if (e.target.tagName === 'IMG') viewer.classList.toggle('bare'); });
+stage.addEventListener('touchmove', e => {
+  if (!zImg()) return;
+  if (tmode === 2 && e.touches.length >= 2) {
+    e.preventDefault();
+    const a = e.touches[0], b = e.touches[1];
+    const s2 = Math.max(1, Math.min(Z.max, ps0 * tdist(a, b) / pd0));
+    const m = zFocus((a.clientX + b.clientX) / 2, (a.clientY + b.clientY) / 2);
+    const px = (pm0.x - pt0.x) / ps0, py = (pm0.y - pt0.y) / ps0;
+    Z.s = s2; Z.x = m.x - s2 * px; Z.y = m.y - s2 * py;
+    zClamp(); zApply(false);
+  } else if (tmode === 1 && e.touches.length === 1) {
+    const t = e.touches[0];
+    if (Math.hypot(t.clientX - sx, t.clientY - sy) > 10) moved = true;
+    if (Z.s > 1.01) {
+      e.preventDefault();
+      Z.x += t.clientX - lx; Z.y += t.clientY - ly; zClamp(); zApply(false);
+    }
+    lx = t.clientX; ly = t.clientY;
+  }
+}, { passive: false });
+stage.addEventListener('touchend', e => {
+  lastTouchEnd = Date.now();
+  if (tmode === 2) {
+    if (e.touches.length >= 2) return;
+    if (Z.s < 1.05) { zReset(); zApply(true); }
+    if (e.touches.length === 1) { tmode = 1; moved = true; sx = lx = e.touches[0].clientX; sy = ly = e.touches[0].clientY; }
+    else tmode = 0;
+    return;
+  }
+  if (tmode !== 1 || e.touches.length) return;
+  tmode = 0;
+  const t = e.changedTouches[0], dx = t.clientX - sx, dy = t.clientY - sy;
+  const isVid = stage.firstChild && stage.firstChild.tagName === 'VIDEO';
+  if (isVid && sy > window.innerHeight - 150) return;
+  if (!moved && Date.now() - st0 < 500 && zImg()) { handleTap(t); return; }
+  if (Z.s <= 1.01 && Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) step(dx < 0 ? 1 : -1);
+}, { passive: true });
+stage.addEventListener('touchcancel', () => { tmode = 0; }, { passive: true });
+stage.addEventListener('click', e => {
+  if (Date.now() - lastTouchEnd < 800) return;
+  if (e.target.tagName === 'IMG') viewer.classList.toggle('bare');
+});
+['gesturestart', 'gesturechange'].forEach(n => document.addEventListener(n, e => { if (!viewer.hidden) e.preventDefault(); }, { passive: false }));
 
 document.addEventListener('keydown', e => {
   if (!$('#lock').hidden) {
