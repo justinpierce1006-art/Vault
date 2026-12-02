@@ -106,6 +106,7 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:poin
     <button id="backBtn" class="tb" hidden>&lsaquo; Back</button>
     <h1 id="title">Vault</h1>
     <div class="spacer"></div>
+    <button id="rndBtn" class="ib" aria-label="Open a random item" hidden><svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor"><path d="M10.59 9.17L5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zm.33 9.41l-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z"/></svg></button>
     <button id="addBtn" class="ib" aria-label="Add photos and videos">+</button>
     <button id="selBtn" class="tb">Select</button>
     <button id="menuBtn" class="ib" aria-label="Menu">&hellip;</button>
@@ -207,7 +208,7 @@ function updateFiles(metas){
 }
 
 /* ---------- app state ---------- */
-const state = { folderId: '', select: false, sel: new Set(), folders: [], files: [], view: [], vi: -1 };
+const state = { vAll: false, folderId: '', select: false, sel: new Set(), folders: [], files: [], view: [], vi: -1 };
 let thumbURLs = [], viewURL = null, showToken = 0, unlocked = false;
 
 async function loadData(){
@@ -439,6 +440,7 @@ function render(){
   $('#title').textContent = state.select ? (state.sel.size ? state.sel.size + ' selected' : 'Select items') : (inRoot ? 'Vault' : folder.name);
   $('#backBtn').hidden = inRoot || state.select;
   $('#addBtn').hidden = state.select;
+  $('#rndBtn').hidden = state.select || !(inRoot ? state.files.length : state.files.some(f => f.folderId === state.folderId));
   $('#menuBtn').hidden = state.select;
   $('#selBtn').textContent = state.select ? 'Done' : 'Select';
   $('#selbar').hidden = !state.select;
@@ -492,12 +494,23 @@ $('#content').addEventListener('click', e => {
   if (state.select) {
     if (state.sel.has(f.id)) state.sel.delete(f.id); else state.sel.add(f.id);
     const y = $('#content').scrollTop; render(); $('#content').scrollTop = y;
-  } else openViewer(+t.dataset.idx);
+  } else { state.vAll = false; openViewer(+t.dataset.idx); }
 });
 $('#backBtn').onclick = () => { state.folderId = ''; render(); };
 $('#selBtn').onclick = () => { state.select = !state.select; state.sel.clear(); render(); };
 $('#allBtn').onclick = () => { state.view.forEach(f => state.sel.add(f.id)); const y = $('#content').scrollTop; render(); $('#content').scrollTop = y; };
 $('#addBtn').onclick = () => $('#picker').click();
+let lastRandomId = null;
+$('#rndBtn').onclick = () => {
+  const all = state.folderId === '';
+  const pool = all ? state.files : state.view;
+  if (!pool.length) { toast('Nothing to show yet'); return; }
+  let i = Math.floor(Math.random() * pool.length);
+  if (pool.length > 1 && pool[i].id === lastRandomId) i = (i + 1 + Math.floor(Math.random() * (pool.length - 1))) % pool.length;
+  lastRandomId = pool[i].id;
+  state.vAll = all;
+  openViewer(i);
+};
 $('#mvBtn').onclick = async () => {
   if (!state.sel.size) { toast('Select something first'); return; }
   const dest = await pickFolder(); if (dest === null) return;
@@ -665,6 +678,7 @@ async function importFiles(list){
 
 /* ---------- viewer ---------- */
 const viewer = $('#viewer'), stage = $('#vstage');
+const vlist = () => state.vAll ? state.files : state.view;
 function clearStage(){
   const v = stage.querySelector('video'); if (v) { try { v.pause(); } catch (e) {} v.removeAttribute('src'); v.load(); }
   stage.innerHTML = '';
@@ -676,14 +690,14 @@ function openViewer(i){
   showItem();
 }
 function closeViewer(silent){
-  showToken++; clearStage(); viewer.hidden = true; state.vi = -1;
+  showToken++; clearStage(); viewer.hidden = true; state.vi = -1; state.vAll = false;
 }
 async function showItem(){
-  const meta = state.view[state.vi]; if (!meta) { closeViewer(); return; }
+  const meta = vlist()[state.vi]; if (!meta) { closeViewer(); return; }
   const token = ++showToken;
-  $('#vcount').textContent = (state.vi + 1) + ' / ' + state.view.length;
+  $('#vcount').textContent = (state.vi + 1) + ' / ' + vlist().length;
   $('#vPrev').hidden = state.vi <= 0;
-  $('#vNext').hidden = state.vi >= state.view.length - 1;
+  $('#vNext').hidden = state.vi >= vlist().length - 1;
   let blob = null;
   try { blob = await dbGet('blobs', meta.id); } catch (e) {}
   if (token !== showToken) return;
@@ -703,27 +717,27 @@ async function showItem(){
 }
 function step(d){
   const n = state.vi + d;
-  if (n < 0 || n >= state.view.length) return;
+  if (n < 0 || n >= vlist().length) return;
   state.vi = n; showItem();
 }
 function afterViewerChange(){
   render();
-  if (!state.view.length) { closeViewer(); return; }
-  state.vi = Math.min(state.vi, state.view.length - 1);
+  if (!vlist().length) { closeViewer(); return; }
+  state.vi = Math.min(state.vi, vlist().length - 1);
   showItem();
 }
 $('#vClose').onclick = () => closeViewer();
 $('#vPrev').onclick = () => step(-1);
 $('#vNext').onclick = () => step(1);
 $('#vDel').onclick = async () => {
-  const meta = state.view[state.vi]; if (!meta) return;
+  const meta = vlist()[state.vi]; if (!meta) return;
   const v = stage.querySelector('video'); if (v) v.pause();
   const ok = await ask({ title: 'Delete this ' + (meta.kind === 'video' ? 'video?' : 'photo?'), text: 'This can\u2019t be undone.', ok: 'Delete', danger: true });
   if (!ok) return;
   await deleteFiles([meta.id]); afterViewerChange();
 };
 $('#vMove').onclick = async () => {
-  const meta = state.view[state.vi]; if (!meta) return;
+  const meta = vlist()[state.vi]; if (!meta) return;
   const dest = await pickFolder(); if (dest === null) return;
   await moveFiles([meta.id], dest); afterViewerChange();
 };
